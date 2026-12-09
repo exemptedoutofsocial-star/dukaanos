@@ -1,0 +1,114 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-paper: #F7F5F0;
+  --color-surface: #FFFFFF;
+  --color-border-hairline: #DDD6CB;
+  --color-emerald-deep: #14532D;
+  --color-emerald-deep-hover: #0F3D21;
+  --color-crimson: #991B1B;
+  --color-crimson-soft: #FEF2F2;
+  --color-amber-deep: #92400E;
+  --color-amber-soft: #FFFBEB;
+  --color-ink-primary: #1C1917;
+  --color-ink-secondary: #44403C;
+  --color-ink-muted: #57534E;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #F7F5F0;
+    color: #1C1917;
+  }
+
+  .num-tabular {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  /* WCAG 2.1 AA high-contrast focus-visible ring on all interactive controls */
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid #14532D;
+    outline-offset: 2px;
+  }
+}
+
+/* Respect prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Subtle ledger scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #CCC4B8;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #A89F92;
+}
+
+/* High-Contrast / Large Text Accessibility Mode (A+) */
+html.a11y-large-text {
+  font-size: 18px;
+}
+
+html.a11y-large-text body {
+  color: #0C0A09;
+  background-color: #F4F1EA;
+}
+
+html.a11y-large-text .border-\[\#DDD6CB\] {
+  border-color: #A8A095;
+}
+
+/* Clean Print CSS: print ONLY active receipt or daily closing sheet */
+@media print {
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-sheet {
+    position: static !important;
+    inset: auto !important;
+    background: #FFFFFF !important;
+    box-shadow: none !important;
+    border: none !important;
+    max-width: 100% !important;
+    width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+}
+

@@ -1,0 +1,6 @@
+{
+  "name": "DukaanOS",
+  "description": "Voice-and-photo-first AI Operations Copilot for Indian MSMEs — scan supplier bills, log Hinglish voice entries, manage stock margins, recover overdue udhaar, and launch WhatsApp clearance promos.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
