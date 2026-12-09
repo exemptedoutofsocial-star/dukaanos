@@ -2,6 +2,7 @@ import type {
   AiTraceEntry,
   AppLanguage,
   CreditReminderDraft,
+  CustomerSupportReply,
   ExtractedBill,
   InventoryItem,
   MarginAdvisorResponse,
@@ -12,12 +13,14 @@ import type {
   StoreProfile,
 } from '../types/domain';
 import {
+  validateCustomerSupportReply,
   validateExtractedBill,
   validateMarginAdvisorResponse,
   validateParsedVoiceResponse,
   validatePromoCampaignPlan,
 } from '../utils/security';
 
+/** Typed response wrapper combining validated AI payload with latency/model trace metadata. */
 export interface GeminiResult<T> {
   data: T;
   trace: AiTraceEntry;
@@ -25,6 +28,29 @@ export interface GeminiResult<T> {
 
 const sessionCache = new Map<string, GeminiResult<unknown>>();
 const inFlightRequests = new Map<string, Promise<GeminiResult<unknown>>>();
+
+/**
+ * Clears the in-session Gemini response cache and active in-flight lock map.
+ * Primarily used by automated tests and workspace reset routines.
+ */
+export function clearGeminiSessionCache(): void {
+  sessionCache.clear();
+  inFlightRequests.clear();
+}
+
+function makeCachedTrace(
+  trace: AiTraceEntry,
+  compressionSummary?: string
+): AiTraceEntry {
+  return {
+    ...trace,
+    id: `tr_cache_${Date.now().toString(36)}`,
+    timestamp: new Date().toISOString(),
+    latencyMs: 1,
+    cached: true,
+    compressionSummary: compressionSummary ?? trace.compressionSummary,
+  };
+}
 
 async function withInFlightLock<T>(
   lockKey: string,
@@ -48,13 +74,27 @@ async function postJson<T>(url: string, body: unknown): Promise<GeminiResult<T>>
     body: JSON.stringify(body),
   });
 
-  const payload = await res.json().catch(() => ({}));
+  const payload = (await res.json().catch(() => ({}))) as {
+    data?: T;
+    trace?: AiTraceEntry;
+    error?: string;
+  };
   if (!res.ok) {
-    throw new Error(payload?.error || `Request failed (${res.status})`);
+    throw new Error(payload.error || `Request failed (${res.status})`);
   }
-  return payload as GeminiResult<T>;
+  if (!payload || payload.data === undefined || !payload.trace) {
+    throw new Error('Malformed AI response payload received from server.');
+  }
+  return {
+    data: payload.data,
+    trace: payload.trace,
+  };
 }
 
+/**
+ * Extracts structured line items, wholesale rates, and GST slabs from a compressed
+ * supplier bill image using the server-side Gemini Vision proxy with session caching.
+ */
 export async function scanSupplierBill(params: {
   imageBase64: string;
   mimeType: string;
@@ -66,20 +106,13 @@ export async function scanSupplierBill(params: {
   const cached = sessionCache.get(lockKey);
   if (cached) {
     return {
-      data: cached.data as ExtractedBill,
-      trace: {
-        ...cached.trace,
-        id: `tr_cache_${Date.now().toString(36)}`,
-        timestamp: new Date().toISOString(),
-        latencyMs: 1,
-        cached: true,
-        compressionSummary: params.compressionSummary ?? cached.trace.compressionSummary,
-      },
+      data: validateExtractedBill(cached.data),
+      trace: makeCachedTrace(cached.trace, params.compressionSummary),
     };
   }
 
   return withInFlightLock(lockKey, async () => {
-    const result = await postJson<ExtractedBill>('/api/gemini/scan-bill', {
+    const result = await postJson<unknown>('/api/gemini/scan-bill', {
       imageBase64: params.imageBase64,
       mimeType: params.mimeType,
       storeName: params.lang === 'hi' ? params.store.nameHi : params.store.name,
@@ -99,6 +132,10 @@ export async function scanSupplierBill(params: {
   });
 }
 
+/**
+ * Parses a natural-language English or Hindi retail utterance into atomic stock,
+ * sale, or customer credit ledger actions via the server-side Gemini proxy.
+ */
 export async function parseVoiceLedger(params: {
   utterance: string;
   store: StoreProfile;
@@ -109,19 +146,13 @@ export async function parseVoiceLedger(params: {
   const cached = sessionCache.get(cacheKey);
   if (cached) {
     return {
-      data: cached.data as ParsedVoiceResponse,
-      trace: {
-        ...cached.trace,
-        id: `tr_cache_${Date.now().toString(36)}`,
-        timestamp: new Date().toISOString(),
-        latencyMs: 1,
-        cached: true,
-      },
+      data: validateParsedVoiceResponse(cached.data),
+      trace: makeCachedTrace(cached.trace),
     };
   }
 
   return withInFlightLock(cacheKey, async () => {
-    const result = await postJson<ParsedVoiceResponse>('/api/gemini/parse-voice', {
+    const result = await postJson<unknown>('/api/gemini/parse-voice', {
       utterance: params.utterance,
       storeName: params.lang === 'hi' ? params.store.nameHi : params.store.name,
       lang: params.lang,
@@ -146,6 +177,10 @@ export async function parseVoiceLedger(params: {
   });
 }
 
+/**
+ * Generates up to 3 quantified restock, bundle, and margin recommendations
+ * grounded in the store's live inventory metrics.
+ */
 export async function runMarginAdvisor(
   store: StoreProfile,
   lang: AppLanguage
@@ -156,40 +191,39 @@ export async function runMarginAdvisor(
   const cached = sessionCache.get(cacheKey);
   if (cached) {
     return {
-      data: cached.data as MarginAdvisorResponse,
-      trace: {
-        ...cached.trace,
-        id: `tr_cache_${Date.now().toString(36)}`,
-        timestamp: new Date().toISOString(),
-        latencyMs: 1,
-        cached: true,
-      },
+      data: validateMarginAdvisorResponse(cached.data),
+      trace: makeCachedTrace(cached.trace),
     };
   }
 
-  const result = await postJson<MarginAdvisorResponse>('/api/gemini/inventory-advisor', {
-    storeName: lang === 'hi' ? store.nameHi : store.name,
-    businessType: lang === 'hi' ? store.businessTypeHi : store.businessType,
-    lang,
-    inventory: store.inventory.map((i) => ({
-      sku: i.sku,
-      name: lang === 'hi' ? i.nameHi : i.name,
-      inStock: i.inStock,
-      reorderPoint: i.reorderPoint,
-      buyPrice: i.buyPrice,
-      sellPrice: i.sellPrice,
-      daysSinceLastSale: i.daysSinceLastSale,
-    })),
-  });
+  return withInFlightLock(cacheKey, async () => {
+    const result = await postJson<unknown>('/api/gemini/inventory-advisor', {
+      storeName: lang === 'hi' ? store.nameHi : store.name,
+      businessType: lang === 'hi' ? store.businessTypeHi : store.businessType,
+      lang,
+      inventory: store.inventory.map((i) => ({
+        sku: i.sku,
+        name: lang === 'hi' ? i.nameHi : i.name,
+        inStock: i.inStock,
+        reorderPoint: i.reorderPoint,
+        buyPrice: i.buyPrice,
+        sellPrice: i.sellPrice,
+        daysSinceLastSale: i.daysSinceLastSale,
+      })),
+    });
 
-  const validated: GeminiResult<MarginAdvisorResponse> = {
-    data: validateMarginAdvisorResponse(result.data),
-    trace: result.trace,
-  };
-  sessionCache.set(cacheKey, validated);
-  return validated;
+    const validated: GeminiResult<MarginAdvisorResponse> = {
+      data: validateMarginAdvisorResponse(result.data),
+      trace: result.trace,
+    };
+    sessionCache.set(cacheKey, validated);
+    return validated;
+  });
 }
 
+/**
+ * Drafts a tone-calibrated WhatsApp credit reminder embedding the store's UPI ID.
+ */
 export async function draftCreditReminder(params: {
   store: StoreProfile;
   customerName: string;
@@ -204,32 +238,32 @@ export async function draftCreditReminder(params: {
   if (cached) {
     return {
       data: cached.data as CreditReminderDraft,
-      trace: {
-        ...cached.trace,
-        id: `tr_cache_${Date.now().toString(36)}`,
-        timestamp: new Date().toISOString(),
-        latencyMs: 1,
-        cached: true,
-      },
+      trace: makeCachedTrace(cached.trace),
     };
   }
 
-  const result = await postJson<CreditReminderDraft>('/api/gemini/credit-reminder', {
-    storeName: params.lang === 'hi' ? params.store.nameHi : params.store.name,
-    ownerName: params.lang === 'hi' ? params.store.ownerNameHi : params.store.ownerName,
-    upiId: params.store.upiId,
-    upiLink: params.upiLink,
-    customerName: params.customerName,
-    pendingBalance: params.pendingBalance,
-    daysOverdue: params.daysOverdue,
-    tone: params.tone,
-    lang: params.lang,
-  });
+  return withInFlightLock(cacheKey, async () => {
+    const result = await postJson<CreditReminderDraft>('/api/gemini/credit-reminder', {
+      storeName: params.lang === 'hi' ? params.store.nameHi : params.store.name,
+      ownerName: params.lang === 'hi' ? params.store.ownerNameHi : params.store.ownerName,
+      upiId: params.store.upiId,
+      upiLink: params.upiLink,
+      customerName: params.customerName,
+      pendingBalance: params.pendingBalance,
+      daysOverdue: params.daysOverdue,
+      tone: params.tone,
+      lang: params.lang,
+    });
 
-  sessionCache.set(cacheKey, result);
-  return result;
+    sessionCache.set(cacheKey, result);
+    return result;
+  });
 }
 
+/**
+ * Generates a break-even-guarded clearance bundle offer, WhatsApp broadcast,
+ * and poster copy for selected slow-moving SKUs.
+ */
 export async function generatePromoCampaign(params: {
   store: StoreProfile;
   hook: PromoHook;
@@ -252,38 +286,79 @@ export async function generatePromoCampaign(params: {
   const cached = sessionCache.get(cacheKey);
   if (cached) {
     return {
-      data: cached.data as PromoCampaignPlan,
-      trace: {
-        ...cached.trace,
-        id: `tr_cache_${Date.now().toString(36)}`,
-        timestamp: new Date().toISOString(),
-        latencyMs: 1,
-        cached: true,
-      },
+      data: validatePromoCampaignPlan(cached.data),
+      trace: makeCachedTrace(cached.trace),
     };
   }
 
-  const result = await postJson<PromoCampaignPlan>('/api/gemini/promo-campaign', {
-    storeName: params.lang === 'hi' ? params.store.nameHi : params.store.name,
-    area: params.lang === 'hi' ? params.store.areaHi : params.store.area,
-    phone: params.store.phone,
-    upiId: params.store.upiId,
-    hook: params.hook,
-    lang: params.lang,
-    selectedItems: params.selectedItems.map((i) => ({
-      name: params.lang === 'hi' ? i.nameHi : i.name,
-      inStock: i.inStock,
-      buyPrice: i.buyPrice,
-      sellPrice: i.sellPrice,
-      daysSinceLastSale: i.daysSinceLastSale,
-    })),
-    fastMovers,
-  });
+  return withInFlightLock(cacheKey, async () => {
+    const result = await postJson<unknown>('/api/gemini/promo-campaign', {
+      storeName: params.lang === 'hi' ? params.store.nameHi : params.store.name,
+      area: params.lang === 'hi' ? params.store.areaHi : params.store.area,
+      phone: params.store.phone,
+      upiId: params.store.upiId,
+      hook: params.hook,
+      lang: params.lang,
+      selectedItems: params.selectedItems.map((i) => ({
+        name: params.lang === 'hi' ? i.nameHi : i.name,
+        inStock: i.inStock,
+        buyPrice: i.buyPrice,
+        sellPrice: i.sellPrice,
+        daysSinceLastSale: i.daysSinceLastSale,
+      })),
+      fastMovers,
+    });
 
-  const validated: GeminiResult<PromoCampaignPlan> = {
-    data: validatePromoCampaignPlan(result.data),
-    trace: result.trace,
-  };
-  sessionCache.set(cacheKey, validated);
-  return validated;
+    const validated: GeminiResult<PromoCampaignPlan> = {
+      data: validatePromoCampaignPlan(result.data),
+      trace: result.trace,
+    };
+    sessionCache.set(cacheKey, validated);
+    return validated;
+  });
+}
+
+/**
+ * Drafts a stock- and price-grounded WhatsApp reply to an incoming customer
+ * support inquiry using live inventory levels and store UPI details.
+ */
+export async function draftCustomerSupportReply(params: {
+  store: StoreProfile;
+  customerQuery: string;
+  lang: AppLanguage;
+}): Promise<GeminiResult<CustomerSupportReply>> {
+  const normalizedQuery = params.customerQuery.trim().toLowerCase();
+  const invSig = params.store.inventory.map((i) => `${i.id}:${i.inStock}:${i.sellPrice}`).join('|');
+  const cacheKey = `support:${params.store.id}:${params.lang}:${normalizedQuery}:${invSig}`;
+  const cached = sessionCache.get(cacheKey);
+  if (cached) {
+    return {
+      data: validateCustomerSupportReply(cached.data),
+      trace: makeCachedTrace(cached.trace),
+    };
+  }
+
+  return withInFlightLock(cacheKey, async () => {
+    const result = await postJson<unknown>('/api/gemini/customer-support', {
+      storeName: params.lang === 'hi' ? params.store.nameHi : params.store.name,
+      area: params.lang === 'hi' ? params.store.areaHi : params.store.area,
+      phone: params.store.phone,
+      upiId: params.store.upiId,
+      customerQuery: params.customerQuery,
+      lang: params.lang,
+      inventory: params.store.inventory.map((i) => ({
+        name: params.lang === 'hi' ? i.nameHi : i.name,
+        inStock: i.inStock,
+        unit: params.lang === 'hi' ? i.unitHi : i.unit,
+        sellPrice: i.sellPrice,
+      })),
+    });
+
+    const validated: GeminiResult<CustomerSupportReply> = {
+      data: validateCustomerSupportReply(result.data),
+      trace: result.trace,
+    };
+    sessionCache.set(cacheKey, validated);
+    return validated;
+  });
 }

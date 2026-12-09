@@ -1,10 +1,11 @@
-import { useEffect, useRef } from 'react';
+import { useRef } from 'react';
 import { CheckCircle2, Download, Printer, X } from 'lucide-react';
-import type { StoreProfile } from '../types/domain';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useTranslation } from '../i18n/useTranslation';
-import { formatINR } from '../utils/formatters';
-import { downloadTextFile } from '../utils/formatters';
+import type { StoreProfile } from '../types/domain';
+import { downloadTextFile, formatINR } from '../utils/formatters';
 
+/** Printable payment settlement receipt payload. */
 export interface PrintableReceiptData {
   receiptNumber: string;
   timestamp: string;
@@ -16,13 +17,20 @@ export interface PrintableReceiptData {
   status: 'PAID' | 'PENDING' | 'FAILED';
 }
 
-interface PaymentReceiptModalProps {
+export interface PaymentReceiptModalProps {
+  /** Controls modal visibility. */
   isOpen: boolean;
+  /** Dismisses the receipt dialog. */
   onClose: () => void;
+  /** Active store workspace profile. */
   store: StoreProfile;
+  /** Receipt payload to render. */
   receipt: PrintableReceiptData | null;
 }
 
+/**
+ * Printable and downloadable UPI/Cash payment receipt dialog with WCAG focus trapping.
+ */
 export function PaymentReceiptModal({
   isOpen,
   onClose,
@@ -30,23 +38,8 @@ export function PaymentReceiptModal({
   receipt,
 }: PaymentReceiptModalProps) {
   const { t, lang } = useTranslation();
-  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
-    closeBtnRef.current?.focus();
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      previousFocusRef.current?.focus();
-    };
-  }, [isOpen, onClose]);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, isOpen && Boolean(receipt), onClose);
 
   if (!isOpen || !receipt) return null;
 
@@ -90,27 +83,32 @@ export function PaymentReceiptModal({
       aria-labelledby="printable-receipt-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 print-only-sheet"
     >
-      <div className="w-full max-w-md rounded-xl border border-[#DDD6CB] bg-white shadow-2xl overflow-hidden print-only-sheet">
-        {/* Modal Header (hidden on print) */}
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="w-full max-w-md rounded-xl border border-[#DDD6CB] bg-white shadow-2xl overflow-hidden print-only-sheet"
+      >
         <div className="no-print flex items-center justify-between border-b border-[#DDD6CB] bg-[#F7F5F0] px-5 py-3.5">
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-[#14532D]" aria-hidden="true" />
+            <CheckCircle2
+              className="w-4 h-4 text-[#14532D]"
+              aria-hidden="true"
+              focusable="false"
+            />
             <h2 id="printable-receipt-title" className="text-sm font-bold text-[#1C1917]">
               {t('receiptModalTitle')}
             </h2>
           </div>
           <button
-            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label={t('closeBtn')}
             className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-md text-[#44403C] hover:bg-[#EAE5DC]"
           >
-            <X className="w-4 h-4" aria-hidden="true" />
+            <X className="w-4 h-4" aria-hidden="true" focusable="false" />
           </button>
         </div>
 
-        {/* Printable Receipt Body */}
         <div className="p-6 space-y-4">
           <div className="text-center border-b border-dashed border-[#DDD6CB] pb-4">
             <div className="text-base font-bold text-[#1C1917]">{storeName}</div>
@@ -162,14 +160,13 @@ export function PaymentReceiptModal({
 
           <p className="text-center text-[11px] text-[#78716C]">{t('receiptVerifiedFooter')}</p>
 
-          {/* Actions (hidden when printing) */}
           <div className="no-print flex flex-wrap gap-2 pt-1">
             <button
               type="button"
               onClick={() => window.print()}
               className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-md bg-[#14532D] px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-[#0F3D21]"
             >
-              <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+              <Printer className="w-3.5 h-3.5" aria-hidden="true" focusable="false" />
               {t('printReceiptBtn')}
             </button>
             <button
@@ -177,7 +174,11 @@ export function PaymentReceiptModal({
               onClick={handleDownloadTxt}
               className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#DDD6CB] bg-white px-3.5 py-2.5 text-xs font-semibold text-[#1C1917] hover:bg-[#F7F5F0]"
             >
-              <Download className="w-3.5 h-3.5 text-[#14532D]" aria-hidden="true" />
+              <Download
+                className="w-3.5 h-3.5 text-[#14532D]"
+                aria-hidden="true"
+                focusable="false"
+              />
               {t('downloadReceiptBtn')}
             </button>
           </div>

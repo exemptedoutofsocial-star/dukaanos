@@ -1,45 +1,36 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import { ClipboardList, Download, Printer, X } from 'lucide-react';
-import type { StoreProfile } from '../types/domain';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useTranslation } from '../i18n/useTranslation';
+import type { StoreProfile } from '../types/domain';
 import { downloadTextFile, formatINR } from '../utils/formatters';
 import { sanitizeCsvCell } from '../utils/security';
 
-interface DailyClosingModalProps {
+export interface DailyClosingModalProps {
+  /** Controls modal visibility. */
   isOpen: boolean;
+  /** Dismisses the modal. */
   onClose: () => void;
+  /** Active store workspace profile. */
   store: StoreProfile;
 }
 
+/**
+ * End-of-day closing summary dialog with CSV/JSON exports, print sheet support,
+ * and WCAG 2.1 AA focus trapping.
+ */
 export function DailyClosingModal({ isOpen, onClose, store }: DailyClosingModalProps) {
   const { t, lang } = useTranslation();
-  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
-    closeBtnRef.current?.focus();
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      previousFocusRef.current?.focus();
-    };
-  }, [isOpen, onClose]);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, isOpen, onClose);
 
   const summary = useMemo(() => {
     const newCreditIssued = store.ledger
       .filter((e) => e.type === 'CREDIT_ADD')
       .reduce((sum, e) => sum + (e.amount ?? 0), 0);
-
     const creditRecovered = store.ledger
       .filter((e) => e.type === 'CREDIT_PAID')
       .reduce((sum, e) => sum + (e.amount ?? 0), 0);
-
     const lowStockItems = store.inventory.filter((i) => i.inStock <= i.reorderPoint);
 
     return {
@@ -119,22 +110,29 @@ export function DailyClosingModal({ isOpen, onClose, store }: DailyClosingModalP
       aria-labelledby="daily-closing-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 print-only-sheet"
     >
-      <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-xl border border-[#DDD6CB] bg-white shadow-2xl print-only-sheet">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-xl border border-[#DDD6CB] bg-white shadow-2xl print-only-sheet"
+      >
         <div className="no-print flex items-center justify-between border-b border-[#DDD6CB] bg-[#F7F5F0] px-5 py-3.5">
           <div className="flex items-center gap-2">
-            <ClipboardList className="w-4 h-4 text-[#14532D]" aria-hidden="true" />
+            <ClipboardList
+              className="w-4 h-4 text-[#14532D]"
+              aria-hidden="true"
+              focusable="false"
+            />
             <h2 id="daily-closing-title" className="text-sm font-bold text-[#1C1917]">
               {t('closingModalTitle')}
             </h2>
           </div>
           <button
-            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label={t('closeBtn')}
             className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-md text-[#44403C] hover:bg-[#EAE5DC]"
           >
-            <X className="w-4 h-4" aria-hidden="true" />
+            <X className="w-4 h-4" aria-hidden="true" focusable="false" />
           </button>
         </div>
 
@@ -224,7 +222,7 @@ export function DailyClosingModal({ isOpen, onClose, store }: DailyClosingModalP
               onClick={handleDownloadCsv}
               className="inline-flex items-center gap-1.5 rounded-md bg-[#14532D] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0F3D21]"
             >
-              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <Download className="w-3.5 h-3.5" aria-hidden="true" focusable="false" />
               {t('closingDownloadCsvBtn')}
             </button>
             <button
@@ -232,7 +230,11 @@ export function DailyClosingModal({ isOpen, onClose, store }: DailyClosingModalP
               onClick={handleDownloadJson}
               className="inline-flex items-center gap-1.5 rounded-md border border-[#DDD6CB] bg-white px-3.5 py-2 text-xs font-semibold text-[#1C1917] hover:bg-[#F7F5F0]"
             >
-              <Download className="w-3.5 h-3.5 text-[#14532D]" aria-hidden="true" />
+              <Download
+                className="w-3.5 h-3.5 text-[#14532D]"
+                aria-hidden="true"
+                focusable="false"
+              />
               {t('closingDownloadJsonBtn')}
             </button>
             <button
@@ -240,7 +242,11 @@ export function DailyClosingModal({ isOpen, onClose, store }: DailyClosingModalP
               onClick={() => window.print()}
               className="inline-flex items-center gap-1.5 rounded-md border border-[#DDD6CB] bg-white px-3.5 py-2 text-xs font-semibold text-[#1C1917] hover:bg-[#F7F5F0]"
             >
-              <Printer className="w-3.5 h-3.5 text-[#14532D]" aria-hidden="true" />
+              <Printer
+                className="w-3.5 h-3.5 text-[#14532D]"
+                aria-hidden="true"
+                focusable="false"
+              />
               {t('closingPrintBtn')}
             </button>
           </div>

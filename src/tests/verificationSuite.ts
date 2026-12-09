@@ -27,6 +27,8 @@ import {
   auditClientEnvKeys,
   isSafeExternalUrl,
   sanitizeCsvCell,
+  validateBillUploadFile,
+  validateCustomerSupportReply,
   validateExtractedBill,
   validateParsedVoiceResponse,
   wrapUntrustedInput,
@@ -398,5 +400,28 @@ export function runVerificationSuite(): TestCaseResult[] {
       );
       return 'Allowed same-origin paths and neutralized external, protocol-relative, and javascript: URLs.';
     }),
+
+    // 20. Bill Upload MIME/5MB Guard & Customer Support Validator
+    runCheck(
+      'upload-and-support-guard',
+      'Bill Upload MIME/5MB Guard & Customer Support Validator',
+      'Security',
+      () => {
+        const okFile = validateBillUploadFile({ type: 'image/jpeg', size: 250_000 });
+        assert(okFile.valid, 'Valid JPEG upload rejected');
+        const badMime = validateBillUploadFile({ type: 'application/pdf', size: 120_000 });
+        assert(!badMime.valid && badMime.code === 'INVALID_TYPE', 'Non-image MIME accepted');
+        const tooBig = validateBillUploadFile({ type: 'image/png', size: 6 * 1024 * 1024 });
+        assert(!tooBig.valid && tooBig.code === 'FILE_TOO_LARGE', 'Oversized >5MB file accepted');
+        const reply = validateCustomerSupportReply({
+          replyMessage: 'Yes, Aashirvaad 5kg flour is in stock at ₹265.',
+          stockStatusSummary: 'In stock · ₹265',
+          matchedItems: ['Aashirvaad Whole Wheat Flour 5kg'],
+          suggestedFollowUp: 'Confirm delivery slot',
+        });
+        assert(reply.matchedItems.length === 1, 'Customer support reply validation failed');
+        return 'Enforced JPEG/PNG/WebP MIME allowlist, 5 MB cap, and Customer Support JSON schema.';
+      }
+    ),
   ];
 }

@@ -1,5 +1,7 @@
+import { IMAGE_COMPRESSION_QUALITY, IMAGE_MAX_WIDTH } from '../constants/config';
 import type { ImageCompressionMetrics } from '../types/domain';
 
+/** Compressed data URL output along with byte-reduction metrics. */
 export interface CompressedImageResult {
   dataUrl: string;
   mimeType: string;
@@ -11,16 +13,20 @@ function estimateBase64Bytes(dataUrl: string): number {
   return Math.round((base64.length * 3) / 4);
 }
 
+/** Formats a byte count into human-readable B, KB, or MB units. */
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+/**
+ * Computes aspect-preserving target dimensions capped at `maxWidth` without upscaling.
+ */
 export function computeScaledDimensions(
   width: number,
   height: number,
-  maxWidth = 1280
+  maxWidth = IMAGE_MAX_WIDTH
 ): { width: number; height: number } {
   const safeW = Math.max(1, Math.round(width));
   const safeH = Math.max(1, Math.round(height));
@@ -31,6 +37,9 @@ export function computeScaledDimensions(
   };
 }
 
+/**
+ * Calculates integer percentage savings between original and compressed byte sizes.
+ */
 export function computeCompressionSavings(
   originalBytes: number,
   compressedBytes: number
@@ -46,8 +55,8 @@ export function computeCompressionSavings(
  */
 export async function compressImageDataUrl(
   sourceDataUrl: string,
-  maxWidth = 1280,
-  quality = 0.82
+  maxWidth = IMAGE_MAX_WIDTH,
+  quality = IMAGE_COMPRESSION_QUALITY
 ): Promise<CompressedImageResult> {
   const originalBytes = estimateBase64Bytes(sourceDataUrl);
 
@@ -55,9 +64,11 @@ export async function compressImageDataUrl(
     const img = new Image();
     img.onload = () => {
       try {
-        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
-        const targetWidth = Math.max(1, Math.round(img.width * scale));
-        const targetHeight = Math.max(1, Math.round(img.height * scale));
+        const { width: targetWidth, height: targetHeight } = computeScaledDimensions(
+          img.width,
+          img.height,
+          maxWidth
+        );
 
         const canvas = document.createElement('canvas');
         canvas.width = targetWidth;
@@ -85,10 +96,7 @@ export async function compressImageDataUrl(
 
         const compressedUrl = canvas.toDataURL('image/jpeg', quality);
         const compressedBytes = estimateBase64Bytes(compressedUrl);
-        const savedPercent =
-          originalBytes > 0
-            ? Math.max(0, Math.round(((originalBytes - compressedBytes) / originalBytes) * 100))
-            : 0;
+        const savedPercent = computeCompressionSavings(originalBytes, compressedBytes);
 
         resolve({
           dataUrl: compressedUrl,
@@ -110,6 +118,7 @@ export async function compressImageDataUrl(
   });
 }
 
+/** Formats compression metrics into a concise diagnostic summary badge string. */
 export function formatCompressionSummary(metrics: ImageCompressionMetrics): string {
   return `${formatBytes(metrics.originalBytes)} → ${formatBytes(metrics.compressedBytes)} (${metrics.savedPercent}% saved, ${metrics.width}×${metrics.height})`;
 }

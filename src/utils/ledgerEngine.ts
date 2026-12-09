@@ -1,17 +1,24 @@
+import {
+  DEAD_STOCK_DAYS,
+  MAX_LEDGER_ENTRIES,
+  OVERDUE_DAYS_THRESHOLD,
+} from '../constants/config';
 import type {
   AppLanguage,
   CustomerAccount,
+  CustomerSupportReply,
   ExtractedBill,
-  GstTaxRecord,
   InventoryItem,
   LedgerEntry,
   ParsedVoiceAction,
   PaymentMode,
+  PromoCampaignPlan,
   StockStatus,
   StoreProfile,
 } from '../types/domain';
 import { computeExclusiveGst, splitInclusiveGst } from './gstEngine';
 
+/** Aggregated top-level operational KPIs for a merchant store. */
 export interface StoreKPIs {
   cashCollectedToday: number;
   overdueCreditTotal: number;
@@ -20,8 +27,10 @@ export interface StoreKPIs {
   slowStockCount: number;
   lowStockCount: number;
   estimatedSaved: number;
+  supportQueriesDrafted: number;
 }
 
+/** Prioritized actionable alert displayed on the merchant's Today's Desk. */
 export interface PriorityAlert {
   id: string;
   severity: 'critical' | 'warning';
@@ -34,26 +43,42 @@ export interface PriorityAlert {
   targetEntityId?: string;
 }
 
+/**
+ * Classifies an inventory item as `low` (at or below reorder threshold),
+ * `dead` (idle for at least `DEAD_STOCK_DAYS`), or `healthy`.
+ */
 export function getStockStatus(item: InventoryItem): StockStatus {
   if (item.inStock <= item.reorderPoint) return 'low';
-  if (item.daysSinceLastSale >= 21) return 'dead';
+  if (item.daysSinceLastSale >= DEAD_STOCK_DAYS) return 'dead';
   return 'healthy';
 }
 
+/**
+ * Computes gross margin percentage `((sellPrice - buyPrice) / sellPrice) * 100`.
+ * Returns `0` when selling price is zero or negative.
+ */
 export function getGrossMarginPct(item: InventoryItem): number {
   if (item.sellPrice <= 0) return 0;
   return ((item.sellPrice - item.buyPrice) / item.sellPrice) * 100;
 }
 
+/**
+ * Derives daily KPI totals (cash collected, overdue credit, slow-stock capital,
+ * low-stock count, estimated savings, and customer queries drafted) from a store profile.
+ */
 export function computeStoreKPIs(store: StoreProfile): StoreKPIs {
   const overdueCustomers = store.customers.filter(
-    (c) => c.pendingBalance > 0 && c.daysOverdue > 7
+    (c) => c.pendingBalance > 0 && c.daysOverdue > OVERDUE_DAYS_THRESHOLD
   );
   const overdueCreditTotal = overdueCustomers.reduce((sum, c) => sum + c.pendingBalance, 0);
 
-  const slowItems = store.inventory.filter((i) => i.daysSinceLastSale >= 21 && i.inStock > 0);
+  const slowItems = store.inventory.filter(
+    (i) => i.daysSinceLastSale >= DEAD_STOCK_DAYS && i.inStock > 0
+  );
   const slowStockCapital = slowItems.reduce((sum, i) => sum + i.buyPrice * i.inStock, 0);
   const lowStockCount = store.inventory.filter((i) => i.inStock <= i.reorderPoint).length;
+  const ledgerSupportCount = store.ledger.filter((e) => e.type === 'SUPPORT_REPLIED').length;
+  const supportQueriesDrafted = Math.max(store.supportQueriesDrafted ?? 0, ledgerSupportCount);
 
   return {
     cashCollectedToday: store.cashCollectedToday,
@@ -63,14 +88,22 @@ export function computeStoreKPIs(store: StoreProfile): StoreKPIs {
     slowStockCount: slowItems.length,
     lowStockCount,
     estimatedSaved: store.estimatedSaved,
+    supportQueriesDrafted,
   };
 }
 
-export function buildPriorityAlerts(store: StoreProfile, lang: AppLanguage = 'en'): PriorityAlert[] {
+/**
+ * Builds up to 5 ranked priority operational alerts (overdue credit, low stock,
+ * and idle inventory) localized to the requested language.
+ */
+export function buildPriorityAlerts(
+  store: StoreProfile,
+  lang: AppLanguage = 'en'
+): PriorityAlert[] {
   const alerts: PriorityAlert[] = [];
 
   const overdueList = [...store.customers]
-    .filter((c) => c.pendingBalance > 0 && c.daysOverdue > 7)
+    .filter((c) => c.pendingBalance > 0 && c.daysOverdue > OVERDUE_DAYS_THRESHOLD)
     .sort((a, b) => b.pendingBalance - a.pendingBalance);
 
   for (const cust of overdueList.slice(0, 2)) {
@@ -113,7 +146,7 @@ export function buildPriorityAlerts(store: StoreProfile, lang: AppLanguage = 'en
   }
 
   const deadList = [...store.inventory]
-    .filter((i) => i.daysSinceLastSale >= 21 && i.inStock > 0)
+    .filter((i) => i.daysSinceLastSale >= DEAD_STOCK_DAYS && i.inStock > 0)
     .sort((a, b) => b.buyPrice * b.inStock - a.buyPrice * a.inStock);
 
   if (deadList[0]) {
@@ -138,12 +171,16 @@ export function buildPriorityAlerts(store: StoreProfile, lang: AppLanguage = 'en
   return alerts;
 }
 
+/**
+ * Finds the best matching inventory SKU by exact or substring match on English/Hindi names.
+ */
 export function findMatchingInventoryItem(
   inventory: InventoryItem[],
   queryName?: string
 ): InventoryItem | undefined {
   if (!queryName) return undefined;
   const q = queryName.toLowerCase().trim();
+  if (!q) return undefined;
   const exact = inventory.find(
     (i) => i.name.toLowerCase() === q || i.nameHi.toLowerCase() === q
   );
@@ -156,12 +193,16 @@ export function findMatchingInventoryItem(
   );
 }
 
+/**
+ * Finds a matching customer credit account by exact or partial English/Hindi name match.
+ */
 export function findMatchingCustomer(
   customers: CustomerAccount[],
   queryName?: string
 ): CustomerAccount | undefined {
   if (!queryName) return undefined;
   const q = queryName.toLowerCase().trim();
+  if (!q) return undefined;
   return customers.find(
     (c) =>
       c.name.toLowerCase() === q ||
@@ -182,6 +223,10 @@ function makeUndoSnapshot(store: StoreProfile) {
   };
 }
 
+/**
+ * Applies one or more parsed voice/text ledger actions atomically to a store snapshot,
+ * updating inventory, customer balances, GSTR-1/GSTR-2B records, and undo history.
+ */
 export function applyVoiceActionsToStore(
   store: StoreProfile,
   actions: ParsedVoiceAction[]
@@ -201,12 +246,13 @@ export function applyVoiceActionsToStore(
   const todayStr = nowIso.slice(0, 10);
 
   actions.forEach((act, idx) => {
+    const safeAmount = Number.isFinite(act.amount) && act.amount > 0 ? Math.round(act.amount) : 0;
     const entryId = `le_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
 
     if (act.type === 'STOCK_IN') {
       const qty = Math.max(1, act.qty || 1);
       const matched = findMatchingInventoryItem(inventory, act.itemName);
-      const unitCost = act.amount > 0 ? Math.round(act.amount / qty) : matched?.buyPrice || 0;
+      const unitCost = safeAmount > 0 ? Math.round(safeAmount / qty) : matched?.buyPrice || 0;
       const gstRate = matched?.gstPercent ?? 5;
 
       if (matched) {
@@ -233,8 +279,8 @@ export function applyVoiceActionsToStore(
         });
       }
 
-      if (act.amount > 0 && gstRate > 0) {
-        const split = splitInclusiveGst(act.amount, gstRate);
+      if (safeAmount > 0 && gstRate > 0) {
+        const split = splitInclusiveGst(safeAmount, gstRate);
         gstRecords.unshift({
           id: `gst_in_${Date.now()}_${idx}`,
           date: todayStr,
@@ -248,7 +294,7 @@ export function applyVoiceActionsToStore(
           gstRate,
           cgstAmount: split.cgstAmount,
           sgstAmount: split.sgstAmount,
-          totalAmount: act.amount,
+          totalAmount: safeAmount,
         });
       }
 
@@ -261,7 +307,7 @@ export function applyVoiceActionsToStore(
         titleHi: `स्टॉक प्राप्ति — ${act.itemName || 'आइटम'}`,
         detail: `+${qty} ${act.unit || matched?.unit || 'pcs'} logged (${act.note || 'Voice/Text entry'})`,
         detailHi: `+${qty} ${act.unit || matched?.unitHi || 'नग'} दर्ज (${act.note || 'वॉइस प्रविष्टि'})`,
-        amount: act.amount,
+        amount: safeAmount,
         gstPercent: gstRate,
         undoable: idx === 0,
         undoSnapshot: idx === 0 ? snapshot : undefined,
@@ -269,7 +315,7 @@ export function applyVoiceActionsToStore(
     } else if (act.type === 'SALE') {
       const qty = Math.max(1, act.qty || 1);
       const matched = findMatchingInventoryItem(inventory, act.itemName);
-      const saleAmount = act.amount > 0 ? act.amount : (matched?.sellPrice || 100) * qty;
+      const saleAmount = safeAmount > 0 ? safeAmount : (matched?.sellPrice || 100) * qty;
       const gstRate = matched?.gstPercent ?? 5;
 
       if (matched) {
@@ -329,10 +375,11 @@ export function applyVoiceActionsToStore(
         undoSnapshot: idx === 0 ? snapshot : undefined,
       });
     } else if (act.type === 'CREDIT_ADD') {
+      if (safeAmount <= 0) return;
       const custName = act.customerName || 'Walk-in Customer';
       const existing = findMatchingCustomer(customers, custName);
       if (existing) {
-        existing.pendingBalance += act.amount;
+        existing.pendingBalance += safeAmount;
         existing.lastTransactionDate = todayStr;
         existing.lastTransactionNote = act.note || 'Credit added via voice entry';
         existing.lastTransactionNoteHi = act.note || 'वॉइस प्रविष्टि द्वारा उधार जोड़ा गया';
@@ -340,7 +387,7 @@ export function applyVoiceActionsToStore(
           id: `ct_${Date.now()}_${idx}`,
           date: todayStr,
           type: 'credit',
-          amount: act.amount,
+          amount: safeAmount,
           note: act.note || 'Credit added',
           mode: 'CREDIT',
         });
@@ -351,7 +398,7 @@ export function applyVoiceActionsToStore(
           nameHi: custName,
           phone: '9810000000',
           email: 'customer@example.in',
-          pendingBalance: act.amount,
+          pendingBalance: safeAmount,
           daysOverdue: 0,
           trustScore: 'Regular',
           lastTransactionDate: todayStr,
@@ -362,7 +409,7 @@ export function applyVoiceActionsToStore(
               id: `ct_${Date.now()}_${idx}`,
               date: todayStr,
               type: 'credit',
-              amount: act.amount,
+              amount: safeAmount,
               note: act.note || 'New credit account',
               mode: 'CREDIT',
             },
@@ -378,37 +425,39 @@ export function applyVoiceActionsToStore(
         titleHi: `उधार दर्ज — ${existing?.nameHi || custName}`,
         detail: act.note || 'Added to customer credit ledger',
         detailHi: act.note || 'ग्राहक उधार खाते में जोड़ा गया',
-        amount: act.amount,
+        amount: safeAmount,
         paymentMode: 'CREDIT',
         undoable: idx === 0,
         undoSnapshot: idx === 0 ? snapshot : undefined,
       });
     } else if (act.type === 'CREDIT_PAID') {
+      if (safeAmount <= 0) return;
       const custName = act.customerName || 'Customer';
       const existing = findMatchingCustomer(customers, custName);
       const mode: PaymentMode = act.paymentMode === 'CASH' ? 'CASH' : 'UPI';
+      const settled = existing ? Math.min(existing.pendingBalance, safeAmount) : safeAmount;
 
       if (existing) {
-        existing.pendingBalance = Math.max(0, existing.pendingBalance - act.amount);
+        existing.pendingBalance = Math.max(0, existing.pendingBalance - settled);
         if (existing.pendingBalance === 0) {
           existing.daysOverdue = 0;
           existing.trustScore = 'Regular';
         }
         existing.lastTransactionDate = todayStr;
-        existing.lastTransactionNote = `Paid ₹${act.amount} via ${mode}`;
-        existing.lastTransactionNoteHi = `${mode} द्वारा ₹${act.amount} प्राप्त`;
+        existing.lastTransactionNote = `Paid ₹${settled} via ${mode}`;
+        existing.lastTransactionNoteHi = `${mode} द्वारा ₹${settled} प्राप्त`;
         existing.history.unshift({
           id: `ct_${Date.now()}_${idx}`,
           date: todayStr,
           type: 'payment',
-          amount: act.amount,
+          amount: settled,
           note: act.note || `Settled via ${mode}`,
           mode,
         });
       }
 
-      cashCollectedToday += act.amount;
-      estimatedSaved += Math.round(act.amount * 0.05);
+      cashCollectedToday += settled;
+      estimatedSaved += Math.round(settled * 0.05);
 
       addedEntries.push({
         id: entryId,
@@ -418,7 +467,7 @@ export function applyVoiceActionsToStore(
         titleHi: `उधार चुकता — ${existing?.nameHi || custName}`,
         detail: act.note || `Payment received via ${mode}`,
         detailHi: act.note || `${mode} द्वारा भुगतान प्राप्त`,
-        amount: act.amount,
+        amount: settled,
         paymentMode: mode,
         undoable: idx === 0,
         undoSnapshot: idx === 0 ? snapshot : undefined,
@@ -434,12 +483,16 @@ export function applyVoiceActionsToStore(
       gstRecords,
       cashCollectedToday,
       estimatedSaved,
-      ledger: [...addedEntries, ...store.ledger].slice(0, 60),
+      ledger: [...addedEntries, ...store.ledger].slice(0, MAX_LEDGER_ENTRIES),
     },
     addedEntries,
   };
 }
 
+/**
+ * Posts a verified supplier invoice to inventory and GSTR-2B input tax records,
+ * returning wholesale cost-hike alerts when a supplier's unit cost exceeds prior buy price.
+ */
 export function applySupplierBillToStore(
   store: StoreProfile,
   bill: ExtractedBill
@@ -526,12 +579,16 @@ export function applySupplierBillToStore(
       inventory,
       gstRecords,
       estimatedSaved: store.estimatedSaved + 350 + priceAlerts.length * 250,
-      ledger: [newEntry, ...store.ledger].slice(0, 60),
+      ledger: [newEntry, ...store.ledger].slice(0, MAX_LEDGER_ENTRIES),
     },
     priceAlerts,
   };
 }
 
+/**
+ * Reverts an undoable ledger entry by restoring its captured inventory,
+ * customer credit, cash collected, and GST record snapshot.
+ */
 export function undoLedgerEntry(store: StoreProfile, entryId: string): StoreProfile {
   const target = store.ledger.find((e) => e.id === entryId);
   if (!target || !target.undoable || !target.undoSnapshot) {
@@ -549,6 +606,10 @@ export function undoLedgerEntry(store: StoreProfile, entryId: string): StoreProf
   };
 }
 
+/**
+ * Settles a customer credit balance via UPI or Cash while rejecting non-positive
+ * amounts and capping settlement so customer balances never drop below zero.
+ */
 export function settleCustomerPayment(
   store: StoreProfile,
   params: {
@@ -559,12 +620,25 @@ export function settleCustomerPayment(
     note?: string;
   }
 ): StoreProfile {
+  if (!Number.isFinite(params.amount) || params.amount <= 0) {
+    return store;
+  }
+
+  const targetCustomer = store.customers.find((c) => c.id === params.customerId);
+  if (!targetCustomer || targetCustomer.pendingBalance <= 0) {
+    return store;
+  }
+
+  const settledAmount = Math.min(targetCustomer.pendingBalance, Math.round(params.amount));
+  if (settledAmount <= 0) {
+    return store;
+  }
+
   const snapshot = makeUndoSnapshot(store);
   const todayStr = new Date().toISOString().slice(0, 10);
   const customers = store.customers.map((c) => {
     if (c.id !== params.customerId) return c;
-    const paid = Math.min(c.pendingBalance, Math.max(0, params.amount));
-    const nextBalance = Math.max(0, c.pendingBalance - paid);
+    const nextBalance = Math.max(0, c.pendingBalance - settledAmount);
     return {
       ...c,
       pendingBalance: nextBalance,
@@ -572,17 +646,17 @@ export function settleCustomerPayment(
       trustScore: nextBalance === 0 ? ('Regular' as const) : c.trustScore,
       lastTransactionDate: todayStr,
       lastTransactionNote: params.utr
-        ? `Paid ₹${paid} via ${params.mode} (UTR ${params.utr})`
-        : `Paid ₹${paid} via ${params.mode}`,
+        ? `Paid ₹${settledAmount} via ${params.mode} (UTR ${params.utr})`
+        : `Paid ₹${settledAmount} via ${params.mode}`,
       lastTransactionNoteHi: params.utr
-        ? `${params.mode} द्वारा ₹${paid} प्राप्त (UTR ${params.utr})`
-        : `${params.mode} द्वारा ₹${paid} प्राप्त`,
+        ? `${params.mode} द्वारा ₹${settledAmount} प्राप्त (UTR ${params.utr})`
+        : `${params.mode} द्वारा ₹${settledAmount} प्राप्त`,
       history: [
         {
           id: `ct_pay_${Date.now()}`,
           date: todayStr,
           type: 'payment' as const,
-          amount: paid,
+          amount: settledAmount,
           note: params.note || `Payment settled via ${params.mode}`,
           mode: params.mode,
           utr: params.utr,
@@ -592,17 +666,12 @@ export function settleCustomerPayment(
     };
   });
 
-  const targetCustomer = store.customers.find((c) => c.id === params.customerId);
-  const settledAmount = targetCustomer
-    ? Math.min(targetCustomer.pendingBalance, Math.max(0, params.amount))
-    : Math.max(0, params.amount);
-
   const entry: LedgerEntry = {
     id: `le_pay_${Date.now()}`,
     timestamp: new Date().toISOString(),
     type: 'CREDIT_PAID',
-    title: `Credit Settled — ${targetCustomer?.name || 'Customer'}`,
-    titleHi: `उधार चुकता — ${targetCustomer?.nameHi || 'ग्राहक'}`,
+    title: `Credit Settled — ${targetCustomer.name}`,
+    titleHi: `उधार चुकता — ${targetCustomer.nameHi}`,
     detail: params.utr
       ? `Collected via ${params.mode} · Ref ${params.utr}`
       : `Collected via ${params.mode}`,
@@ -621,6 +690,60 @@ export function settleCustomerPayment(
     customers,
     cashCollectedToday: store.cashCollectedToday + settledAmount,
     estimatedSaved: store.estimatedSaved + Math.round(settledAmount * 0.05),
-    ledger: [entry, ...store.ledger].slice(0, 60),
+    ledger: [entry, ...store.ledger].slice(0, MAX_LEDGER_ENTRIES),
+  };
+}
+
+/**
+ * Records a drafted customer support reply in the store ledger and increments
+ * the `supportQueriesDrafted` KPI counter.
+ */
+export function recordSupportReplyInStore(
+  store: StoreProfile,
+  queryPreview: string,
+  reply: CustomerSupportReply
+): StoreProfile {
+  const cleanQuery = queryPreview.trim().slice(0, 60) || 'Customer inquiry';
+  const entry: LedgerEntry = {
+    id: `le_sup_${Date.now()}`,
+    timestamp: new Date().toISOString(),
+    type: 'SUPPORT_REPLIED',
+    title: `Support Reply — ${cleanQuery}`,
+    titleHi: `ग्राहक उत्तर — ${cleanQuery}`,
+    detail: reply.stockStatusSummary.slice(0, 90),
+    detailHi: reply.stockStatusSummary.slice(0, 90),
+  };
+
+  return {
+    ...store,
+    supportQueriesDrafted: (store.supportQueriesDrafted ?? 0) + 1,
+    estimatedSaved: store.estimatedSaved + 80,
+    ledger: [entry, ...store.ledger].slice(0, MAX_LEDGER_ENTRIES),
+  };
+}
+
+/**
+ * Records a launched clearance promo campaign in the store ledger.
+ */
+export function recordPromoLaunchInStore(
+  store: StoreProfile,
+  plan: PromoCampaignPlan
+): StoreProfile {
+  return {
+    ...store,
+    estimatedSaved: store.estimatedSaved + Math.round(plan.estimatedCapitalFreed * 0.15),
+    ledger: [
+      {
+        id: `le_promo_${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        type: 'PROMO_LAUNCHED' as const,
+        title: `Clearance Offer — ${plan.campaignTitle}`,
+        titleHi: `क्लियरेंस ऑफ़र — ${plan.campaignTitle}`,
+        detail: `Offer ₹${plan.offerPrice} (Break-even ₹${plan.breakEvenCost})`,
+        detailHi: `ऑफ़र ₹${plan.offerPrice} (न्यूनतम लागत ₹${plan.breakEvenCost})`,
+        amount: plan.offerPrice,
+      },
+      ...store.ledger,
+    ].slice(0, MAX_LEDGER_ENTRIES),
   };
 }

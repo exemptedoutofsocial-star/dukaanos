@@ -14,8 +14,16 @@ export interface PayUSignResponse {
   message?: string;
 }
 
+let payuTxnCounter = 0;
+
+/**
+ * Generates a collision-free PayU transaction identifier safe under rapid burst calls.
+ */
 export function generatePayUTxnId(): string {
-  return `DKPAYU${Date.now()}${Math.floor(100 + Math.random() * 899)}`;
+  payuTxnCounter = (payuTxnCounter + 1) % 10_000;
+  const seq = payuTxnCounter.toString(36).toUpperCase().padStart(3, '0');
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase().padStart(4, '0');
+  return `DKPAYU${Date.now().toString(36).toUpperCase()}${seq}${rand}`;
 }
 
 /**
